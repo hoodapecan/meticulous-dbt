@@ -44,6 +44,21 @@
                              RudderStack connection. SYNC_LOG.PRIMARY_KEY
                              holds its value. Defaults to
                              'offline_conversion_key'.
+        connections:         optional mapping of RudderStack connection id
+                             → that connection's primary-key column, e.g.
+                             {'3B4isEm…': 'offline_conversion_key'}. When
+                             given, ONLY these connections are read (both
+                             SYNC_LOG rows and snapshot tables) and each
+                             uses its own key; primary_key_column is
+                             ignored. Use it as soon as an account has
+                             more than one Reverse ETL connection:
+                             connections are keyed differently (an
+                             audience sync has no offline_conversion_key),
+                             and without it one new connection breaks the
+                             snapshot with "invalid identifier". Ids
+                             compare case-insensitively. Default none =
+                             every connection, all keyed on
+                             primary_key_column.
         email_columns:       payload keys holding email addresses. Stored
                              as sha256(lower(trim(value))). Default
                              ['EMAIL'].
@@ -79,7 +94,14 @@
     'latest_snapshot' must not be rewritten, and a same-run payload never
     changes after its run.
 #}
-{% macro rudderstack_sync_history(sync_log, primary_key_column='offline_conversion_key', email_columns=['EMAIL'], phone_columns=['PHONE', 'MOBILE_PHONE']) %}
+{% macro rudderstack_sync_history(sync_log, primary_key_column='offline_conversion_key', email_columns=['EMAIL'], phone_columns=['PHONE', 'MOBILE_PHONE'], connections=none) %}
+    {#- connection id (upper) → primary-key column; empty = all connections -#}
+    {%- set pk_by_connection = {} -%}
+    {%- if connections -%}
+        {%- for conn_id, pk_col in connections.items() -%}
+            {%- do pk_by_connection.update({conn_id | upper: pk_col}) -%}
+        {%- endfor -%}
+    {%- endif -%}
     {%- set snapshots = [] -%}
     {%- if execute and not meticulous_dbt._skip_runtime_lookups() -%}
         {%- set lookup -%}
@@ -94,12 +116,13 @@
         {%- for row in run_query(lookup).rows -%}
             {#- SNAPSHOT_<CONN>_<RUN>; neither id contains an underscore -#}
             {%- set parts = row[0].split('_') -%}
-            {%- if parts | length == 3 -%}
+            {%- if parts | length == 3 and (not pk_by_connection or parts[1] | upper in pk_by_connection) -%}
                 {%- do snapshots.append({
                     'table': row[0],
                     'connection': parts[1],
                     'run': parts[2],
                     'created_at': row[1],
+                    'primary_key_column': pk_by_connection.get(parts[1] | upper, primary_key_column),
                 }) -%}
             {%- endif -%}
         {%- endfor -%}
@@ -117,6 +140,11 @@ with sync_log as (
         sync_started_at,
         sync_finished_at
     from {{ sync_log }}
+    {%- if pk_by_connection %}
+    where upper(connection_id) in (
+        {%- for conn_id in pk_by_connection %}'{{ conn_id }}'{% if not loop.last %}, {% endif %}{% endfor -%}
+    )
+    {%- endif %}
     qualify row_number() over (
         partition by connection_id, sync_run_id, primary_key
         order by sync_finished_at desc
@@ -142,7 +170,7 @@ raw_snapshots as (
     select
         '{{ s.connection }}' as connection_key,
         '{{ s.run }}' as run_key,
-        to_varchar({{ primary_key_column }}) as primary_key,
+        to_varchar({{ s.primary_key_column }}) as primary_key,
         '{{ s.created_at }}'::timestamp_tz as snapshot_created_at,
         object_delete(object_construct_keep_null(*), 'RUDDER_OPERATION_TYPE') as raw_payload
     from {{ sync_log.database }}.{{ sync_log.schema }}.{{ s.table }}

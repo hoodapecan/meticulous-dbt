@@ -145,6 +145,15 @@ Select body for a client **snapshot** that persists RudderStack Reverse ETL sync
 {% endsnapshot %}
 ```
 
+An account with more than one Reverse ETL connection must name the connections to keep, each with its own primary-key column. Connections are keyed differently, so without this a new connection (an audience sync, say) fails the snapshot with `invalid identifier`:
+
+```sql
+{{ meticulous_dbt.rudderstack_sync_history(
+    source('rudderstack', 'sync_log'),
+    connections={'<connection id>': 'offline_conversion_key'}
+) }}
+```
+
 
 ## GA4 standard (JP-27)
 
